@@ -1,0 +1,75 @@
+import type { LocalAccount } from "viem";
+import { createApi } from "./api.ts";
+import type { Chain, Vault } from "./chain.ts";
+import type { Db } from "./db.ts";
+import { registerDevTools } from "./dev-tools.ts";
+import { Indexer } from "./indexer.ts";
+import { Relayer } from "./relayer.ts";
+
+export type ServerOptions = {
+  db: Db;
+  chain: Chain;
+  vault: Vault;
+  relayerAccount: LocalAccount;
+  startBlock: number;
+  confirmations: number;
+  pollMs: number;
+  devTools?: boolean;
+  logger?: boolean;
+};
+
+/** Wires the parts together. One loop does all the chain work, so indexing and relaying never overlap. */
+export function createServer(o: ServerOptions) {
+  const relayer = new Relayer(o.db, o.chain, o.vault, o.relayerAccount);
+  let nudge = () => {};
+  const app = createApi({
+    db: o.db,
+    chain: o.chain,
+    vault: o.vault,
+    relayer,
+    confirmations: o.confirmations,
+    wake: () => nudge(),
+    devTools: o.devTools ?? false,
+    logger: o.logger,
+  });
+  const indexer = new Indexer(o.db, o.chain, o.vault, {
+    startBlock: o.startBlock,
+    onRollback: (block) => app.log.info({ block: block.number, hash: block.hash }, "block replaced, rolled back"),
+  });
+  if (o.devTools) registerDevTools(app, o.chain, o.relayerAccount.address);
+
+  const stopping = new AbortController();
+  const loop = async () => {
+    let failures = 0;
+    while (!stopping.signal.aborted) {
+      try {
+        await indexer.sync(stopping.signal);
+        await relayer.tick();
+        failures = 0;
+      } catch (error) {
+        failures++;
+        app.log.error(error, "chain loop failed, will retry");
+      }
+      const wait = Math.min(o.pollMs * 2 ** failures, 30_000);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, wait);
+        nudge = () => (clearTimeout(timer), resolve());
+      });
+    }
+  };
+
+  let running: Promise<void> | undefined;
+  return {
+    app,
+    start() {
+      running = loop();
+    },
+    async stop() {
+      stopping.abort();
+      nudge();
+      await running;
+      await app.close();
+      await o.db.close();
+    },
+  };
+}

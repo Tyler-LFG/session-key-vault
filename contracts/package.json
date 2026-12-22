@@ -2,7 +2,10 @@
   "name": "@vault/contracts",
   "private": true,
   "type": "module",
-  "exports": "./ts/index.ts",
+  "exports": {
+    ".": "./ts/index.ts",
+    "./local": "./ts/local.ts"
+  },
   "scripts": {
     "build": "forge build && node ts/generate.ts",
     "test": "forge test",

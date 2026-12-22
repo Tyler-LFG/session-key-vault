@@ -1,0 +1,67 @@
+import { privateKeyToAccount } from "viem/accounts";
+import { z } from "zod";
+import { connect, type Address, type Hex } from "./chain.ts";
+import { openDb } from "./db.ts";
+import { createServer } from "./server.ts";
+
+const hex = (bytes: number) => z.string().regex(new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`));
+const flag = z.enum(["true", "false"]).default("false").transform((v) => v === "true");
+
+const env = z
+  .object({
+    RPC_URL: z.url(),
+    CHAIN_ID: z.coerce.number().int().positive(),
+    VAULT_ADDRESS: hex(20),
+    TOKEN_ADDRESS: hex(20),
+    PAYEE_ADDRESS: hex(20),
+    RELAYER_PRIVATE_KEY: hex(32),
+    START_BLOCK: z.coerce.number().int().min(0),
+    CONFIRMATIONS: z.coerce.number().int().min(1).default(5),
+    POLL_MS: z.coerce.number().int().min(50).default(1000),
+    PORT: z.coerce.number().int().default(4000),
+    HOST: z.string().default("127.0.0.1"),
+    DATABASE_URL: z.string().optional(),
+    DEV_TOOLS: flag,
+  })
+  .safeParse(process.env);
+
+if (!env.success) {
+  // Names and reasons only. Never print the values: one of them is a private key.
+  for (const issue of env.error.issues) console.error(`${issue.path.join(".")}: ${issue.message}`);
+  process.exit(1);
+}
+const c = env.data;
+if (c.DEV_TOOLS && c.CHAIN_ID !== 31337) {
+  console.error("DEV_TOOLS only works on a local chain (CHAIN_ID 31337).");
+  process.exit(1);
+}
+
+const chain = connect(c.RPC_URL, c.CHAIN_ID);
+const actual = await chain.client.getChainId();
+if (actual !== c.CHAIN_ID) {
+  console.error(`RPC_URL is on chain ${actual}, but CHAIN_ID is ${c.CHAIN_ID}.`);
+  process.exit(1);
+}
+
+const server = createServer({
+  db: await openDb(c.DATABASE_URL),
+  chain,
+  vault: {
+    address: c.VAULT_ADDRESS as Address,
+    token: c.TOKEN_ADDRESS as Address,
+    payee: c.PAYEE_ADDRESS as Address,
+  },
+  relayerAccount: privateKeyToAccount(c.RELAYER_PRIVATE_KEY as Hex),
+  startBlock: c.START_BLOCK,
+  confirmations: c.CONFIRMATIONS,
+  pollMs: c.POLL_MS,
+  devTools: c.DEV_TOOLS,
+  logger: true,
+});
+
+server.start();
+await server.app.listen({ port: c.PORT, host: c.HOST });
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => void server.stop().then(() => process.exit(0)));
+}
