@@ -30,6 +30,12 @@ async function signCard(page: Page, limit: string) {
   await expect(card(page)).toBeVisible();
 }
 
+test.beforeEach(async ({ request }) => {
+  // Put some blocks between this test and the last one, so that replacing blocks only affects our own transactions.
+  const url = `http://127.0.0.1:${process.env.RPC_PORT ?? 18545}`;
+  await request.post(url, { data: { jsonrpc: "2.0", id: 1, method: "anvil_mine", params: [5] } });
+});
+
 test.afterEach(async ({ page }) => {
   // Leave the vault empty for the next test, and check the books while we are here.
   if ((await inVault(page).textContent()) !== "$0.00") {
@@ -53,7 +59,9 @@ test("sign once, read several articles, cancel, withdraw", async ({ page }) => {
   await punched(page, 2, 5);
   await expect(page.getByLabel("Since you opened this page")).toHaveText("Wallet prompts3Payments2");
   await expect(inVault(page)).toHaveText("$0.90");
-  await expect(ledger(page)).toHaveCount(3);
+  for (const [row, text] of ["Nobody in charge", "The key in your tab", "Added money"].entries()) {
+    await expect(ledger(page).nth(row)).toContainText(text);
+  }
 
   await page.reload();
   await punched(page, 2, 5);
@@ -115,8 +123,7 @@ test("a replaced deposit disappears from the balance until it is mined again", a
   await addMoney(page);
   const entries = await ledger(page).count();
   await page.getByRole("button", { name: "Replace the last blocks" }).click();
-  // Not always $0.00: the replaced blocks can also hold the previous test's withdrawal.
-  await expect(inVault(page)).not.toHaveText("$1.00");
+  await expect(inVault(page)).toHaveText("$0.00");
   await expect(inVault(page)).toHaveText("$1.00");
   await expect(ledger(page)).toHaveCount(entries);
 });

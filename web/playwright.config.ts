@@ -1,11 +1,12 @@
 import { defineConfig } from "@playwright/test";
 
 // Its own ports, so that it can run next to `pnpm dev` from another clone.
-const ports = { RPC_PORT: "18545", API_PORT: "14000", WEB_PORT: "13000" };
+const { RPC_PORT = "18545", API_PORT = "14000", WEB_PORT = "13000" } = process.env;
+const ports = { RPC_PORT, API_PORT, WEB_PORT };
 
 export default defineConfig({
   testDir: "e2e",
-  // Every test uses the same demo account on the same chain.
+  // Every test uses the same demo account on the same chain, one after the other.
   workers: 1,
   timeout: 45_000,
   expect: { timeout: 10_000 },
