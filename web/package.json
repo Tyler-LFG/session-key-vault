@@ -1,0 +1,29 @@
+{
+  "name": "@vault/web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "typecheck": "tsc --noEmit -p .",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "*",
+    "@fontsource-variable/source-serif-4": "*",
+    "@tanstack/react-query": "5.108.9",
+    "@vault/contracts": "workspace:*",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "viem": "2.58.15",
+    "wagmi": "3.7.12"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "^26.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "7.1.2"
+  }
+}

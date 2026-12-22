@@ -1,0 +1,25 @@
+{
+  "name": "@vault/server",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "@vault/contracts": "workspace:*",
+    "fastify": "5.12.10",
+    "pg": "8.23.1",
+    "viem": "2.58.15",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "@types/pg": "^8.15.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}

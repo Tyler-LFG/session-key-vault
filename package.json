@@ -1,0 +1,16 @@
+{
+  "name": "session-key-vault",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@9.11.0",
+  "scripts": {
+    "dev": "node scripts/dev.ts",
+    "build:contracts": "pnpm --filter @vault/contracts build",
+    "test": "pnpm test:contracts && pnpm test:server",
+    "test:contracts": "pnpm --filter @vault/contracts test",
+    "test:server": "pnpm --filter @vault/server test",
+    "test:e2e": "pnpm --filter @vault/web test:e2e",
+    "typecheck": "pnpm -r typecheck"
+  }
+}

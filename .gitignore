@@ -1,0 +1,12 @@
+node_modules/
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+web/.next/
+web/next-env.d.ts
+web/test-results/
+web/playwright-report/
+.data/
+.env
+*.tsbuildinfo
+.DS_Store
