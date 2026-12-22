@@ -18,7 +18,8 @@ export type ApiOptions = {
   /** Called when there is new work, so that a payment does not wait for the next poll. */
   wake: () => void;
   devTools: boolean;
-  logger?: boolean;
+  /** Leave out for no logs at all. */
+  logLevel?: string;
 };
 
 class HttpError extends Error {
@@ -63,7 +64,7 @@ type Order = { id: Hex; article: string; price: string; token_hash: string };
 
 export function createApi(options: ApiOptions): FastifyInstance {
   const { db, chain, vault, relayer, confirmations } = options;
-  const app = Fastify({ logger: options.logger ?? false, bodyLimit: 32 * 1024 });
+  const app = Fastify({ logger: options.logLevel ? { level: options.logLevel } : false, bodyLimit: 32 * 1024 });
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof HttpError) {

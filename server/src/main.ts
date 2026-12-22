@@ -22,6 +22,7 @@ const env = z
     HOST: z.string().default("127.0.0.1"),
     DATABASE_URL: z.string().optional(),
     DEV_TOOLS: flag,
+    LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
   })
   .safeParse(process.env);
 
@@ -56,7 +57,7 @@ const server = createServer({
   confirmations: c.CONFIRMATIONS,
   pollMs: c.POLL_MS,
   devTools: c.DEV_TOOLS,
-  logger: true,
+  logLevel: c.LOG_LEVEL,
 });
 
 server.start();

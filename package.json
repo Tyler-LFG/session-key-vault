@@ -12,5 +12,8 @@
     "test:server": "pnpm --filter @vault/server test",
     "test:e2e": "pnpm --filter @vault/web test:e2e",
     "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "@vault/contracts": "workspace:*"
   }
 }

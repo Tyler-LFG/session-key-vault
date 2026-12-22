@@ -15,7 +15,7 @@ export type ServerOptions = {
   confirmations: number;
   pollMs: number;
   devTools?: boolean;
-  logger?: boolean;
+  logLevel?: string;
 };
 
 /** Wires the parts together. One loop does all the chain work, so indexing and relaying never overlap. */
@@ -30,7 +30,7 @@ export function createServer(o: ServerOptions) {
     confirmations: o.confirmations,
     wake: () => nudge(),
     devTools: o.devTools ?? false,
-    logger: o.logger,
+    logLevel: o.logLevel,
   });
   const indexer = new Indexer(o.db, o.chain, o.vault, {
     startBlock: o.startBlock,
