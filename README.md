@@ -69,7 +69,8 @@ their sum. When a block turns out to be gone, deleting it deletes its entries, a
 There is no undo code to get wrong.
 
 **Crashing halfway.** The relayer saves a signed transaction before sending it. After a crash it sends the same one
-again, so there is never a second transaction for the same payment.
+again instead of making another. If a transaction can never be mined, the payment does get a new one, and the contract
+still charges the order once.
 
 [DESIGN.md](DESIGN.md) has the rest: what each part guarantees, what happens when things go wrong, and what was left
 out.
