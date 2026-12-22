@@ -1,0 +1,68 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  FOUNDRY_VERSION: v1.8.5
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: foundry-rs/foundry-toolchain@v1
+        with: { version: "${{ env.FOUNDRY_VERSION }}" }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:contracts
+        env: { FOUNDRY_PROFILE: ci }
+      - name: The generated ABI matches the contracts
+        run: pnpm build:contracts && git diff --exit-code
+
+  server:
+    name: server (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - database: embedded
+          - database: postgres
+            url: postgres://postgres:postgres@localhost:5432/postgres
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: foundry-rs/foundry-toolchain@v1
+        with: { version: "${{ env.FOUNDRY_VERSION }}" }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:server
+        env: { TEST_DATABASE_URL: "${{ matrix.url }}" }
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: foundry-rs/foundry-toolchain@v1
+        with: { version: "${{ env.FOUNDRY_VERSION }}" }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm --filter @vault/web build
+      - run: pnpm --filter @vault/web exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: web/playwright-report

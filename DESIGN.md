@@ -1,124 +1,103 @@
-# 会话密钥金库：设计
+# Design
 
-状态：待确认。确认后才开始写代码；公开前会改写成英文。
+What each part guarantees, and what happens when something goes wrong. For an overview and how to run it, see the
+[README](README.md).
 
-## 要解决什么
+## The contract
 
-链上应用每花一笔钱都要弹一次钱包。这个项目让用户只签一次名，授权一把受限的临时密钥，之后的小额付款不再弹窗。临时密钥就算泄露，损失也有上限。
+`SessionVault` holds balances in one ERC-20, fixed at deployment. It has no admin, no upgrade path and no pause, so
+nobody can move or freeze someone else's money. The cost is that a bug can't be patched: the only fix is a new vault
+that people move to themselves.
 
-演示场景是**按篇付费阅读**：三篇短文，每篇 0.05 测试 USDC，点开即付。文章内容就讲这个项目自己：会话密钥能做什么、链重组时账怎么算、为什么合约没有管理员。
+The owner's wallet signs a `Grant`:
 
-## 一次付款怎么走
-
-```mermaid
-sequenceDiagram
-  participant W as 网页（持有会话密钥）
-  participant S as 服务端
-  participant V as 金库合约
-  Note over W: 用户用钱包签一次授权（不上链、不花 gas）
-  W->>S: 下单
-  S-->>W: 订单号、价格、阅读凭证
-  W->>S: 会话密钥签名的付款
-  S->>V: 代为提交，由服务端付 gas
-  V-->>S: Spent 事件
-  S-->>W: 达到确认数后返回文章
-```
-
-## 合约
-
-一个合约 `SessionVault`，只支持一种在部署时定死的标准 ERC-20。**没有管理员、不能升级、不能暂停**，所以没有人能挪用或冻结用户的钱。代价是发现漏洞也改不了，只能部署新版、让用户自己取款迁移。
-
-用户签的授权 `Grant`：
-
-| 字段 | 作用 |
+| Field | Meaning |
 |---|---|
-| `owner`、`key` | 谁授权、授权给哪把临时密钥 |
-| `payee` | 钱只能付给这一个收款方 |
-| `maxPerSpend`、`maxTotal` | 单笔上限、总额上限 |
-| `expiresAt` | 到期时间 |
-| `epoch` | 用户当前的授权批次，用来一键作废全部授权 |
+| `owner`, `key` | Who gives permission, and to which session key |
+| `payee` | The only account the key can pay |
+| `maxPerSpend`, `maxTotal` | Limits per payment and overall |
+| `expiresAt` | When it stops working |
+| `epoch` | The owner's current epoch. Raising it cancels every earlier grant |
 
-临时密钥签的付款 `Spend`：`grantId`、`orderId`、`amount`、`deadline`。两种签名都用 EIP-712，绑定链和合约地址。
+The session key signs a `Spend` for each payment: `grantId`, `orderId`, `amount`, `deadline`. Both use EIP-712, so a
+signature only works on one chain and one vault.
 
-| 函数 | 谁能调 | 说明 |
+| Function | Who calls it | Notes |
 |---|---|---|
-| `deposit` / `withdraw` | 用户、收款方 | 取款随时可用，不依赖服务端 |
-| `spend` | 任何人代为提交 | 把钱从用户余额记到收款方余额。用户的授权签名只在首次使用时验证 |
-| `revoke` | 用户 | 作废一个授权，**还没上链用过的也能作废**。授权内容丢了就用 `revokeAll` |
-| `revokeAll` | 用户 | 批次加一，之前的授权全部失效 |
+| `deposit`, `withdraw` | Anyone, for themselves | Withdrawing never depends on the server |
+| `spend` | Anyone, on the owner's behalf | Moves money between two balances in the vault |
+| `revoke` | The owner | Also works on a grant that has never been used |
+| `revokeAll` | The owner | For when you no longer have a copy of the grant |
 
-**同一笔订单只会扣一次。** 合约按（用户、收款方、订单号）记账，重试、重复提交、换一个授权再付，都不会重复扣款。
+**An order is charged once.** Payments are recorded by owner, payee and order id. A retry, a duplicate, or a second
+grant for the same order all fail with `OrderAlreadyPaid`.
 
-用户是智能合约钱包时走 ERC-1271 验签。这类签名只在授权首次使用时验证，之后钱包换了主人，要用 `revokeAll` 作废旧授权。
+**Smart-contract wallets** sign through ERC-1271. The owner's signature is only checked the first time a grant is used.
+If the wallet changes hands later, its grants stay valid until `revokeAll`.
 
-## 服务端
+## The indexer
 
-TypeScript、Fastify、PostgreSQL，分三块：
+It handles one block at a time. Before adding a block it checks that the newest block it has is still on the chain and
+is the new block's parent. If not, it removes its newest block and looks again.
 
-**索引。** 逐块处理：先核对新区块的父哈希和库里最新区块是否一致，不一致就从顶部往回删，直到对上，再继续。每个区块在一个数据库事务里写完，日志按区块哈希查询，不会拿到另一条分叉的数据。余额不单独存，而是由流水相加得出，删掉区块时流水一起删，余额自然回到正确值。
+- A block and everything in it are written in one database transaction, so a crash leaves nothing half done.
+- Logs are requested by block hash. Requesting by number could return logs from a different block at the same height.
+- Balances are never stored. They are the sum of `entries`, and entries are deleted with their block.
+- A lock in the database means that two indexers can run by accident without counting anything twice.
 
-**代付。** 先把签好的交易存进数据库，再广播。中途崩溃后重启，重发的是同一笔交易，不会变成两笔。被重组掉的交易也用同样的办法重新广播。
+`GET /health` compares the sum of the ledger with the contract's own total at the same block, and returns 503 if they
+differ.
 
-**以事件为准。** 签名付款谁都能提交，可能有人抢先，让服务端自己那笔失败。所以是否付清只看链上的 `Spent` 事件，并且付款人、收款方、金额、订单号都要对得上。
+## The relayer
 
-**接口。**
+It submits payments and pays the gas. Before accepting one it simulates the call, so a payment that the vault would
+refuse costs nothing.
 
-| 接口 | 作用 |
+- The signed transaction is saved before it is sent. After a crash, the same transaction is sent again.
+- A transaction that a reorg removed is sent again. If its nonce can't be used any more, the payment is signed again as
+  a new transaction. That is safe because the contract charges an order once.
+- If a reorg also removed the deposit that a payment draws on, the payment waits for the deposit to come back, until its
+  deadline.
+- Success is decided by the `Spent` event, not by the relayer's own transaction, because someone else can submit the
+  same payment first.
+
+## The API
+
+| Endpoint | What it does |
 |---|---|
-| `POST /orders` | 下单，返回订单号、价格和阅读凭证 |
-| `POST /orders/:id/pay` | 提交签名付款，重复提交返回同一结果 |
-| `GET /orders/:id` | 付款状态；带凭证且已确认时返回文章 |
-| `GET /accounts/:address`、`…/history` | 余额、分页流水 |
-| `GET /health` | 索引进度，以及库内余额总和与链上是否一致 |
+| `POST /orders` | Creates an order. Returns its id, price and a reading token |
+| `POST /orders/:id/pay` | Submits a signed payment. Sending it again returns the same result |
+| `GET /orders/:id` | Status. With the token, and once confirmed, also the article |
+| `GET /accounts/:address` | Balance, and how much of it is confirmed |
+| `GET /accounts/:address/history` | Entries, newest first, with a cursor |
+| `GET /health` | Indexing progress, and whether the ledger matches the chain |
 
-金额一律用最小单位的整数字符串，不用浮点数。
+Order ids are public once they are on the chain, so an id alone doesn't unlock anything. The server stores only a hash
+of the token. Amounts are strings of whole token units.
 
-## 网页
+## The web app
 
-Next.js、React、wagmi、viem，一个页面走完全程：存款 → 设定上限并授权 → 点开文章付款 → 看流水 → 撤销 → 取款。
+- The session key is in `sessionStorage`: it survives a reload and is gone when the tab closes. Any script that runs on
+  the page could read it, which is why the limits are enforced by the contract and not by the page.
+- An order is saved before it is paid. Trying again after an error pays the same order.
+- The demo wallet asks for approval like a real one. It uses a public test key, so it only works on a local chain.
 
-- **演示钱包：** 本地链上提供内置测试钱包，不装 MetaMask 也能试。它有自己的确认弹窗，这样能直观看到“授权弹一次，付款不弹”。也支持普通浏览器钱包。
-- **触发重组按钮：** 只在本地链出现。点一下，最近几个区块被替换，能看到流水消失、重新确认、余额对回来。
-- **临时密钥：** 存在 `sessionStorage`，关掉标签页就没了，需要重新授权。
+## When things go wrong
 
-## 出了问题会怎样
-
-| 情况 | 结果 |
+| What happens | Result |
 |---|---|
-| 临时密钥被偷 | 最多把剩余额度付给指定的收款方，付不到别处；用户可撤销 |
-| 服务端作恶 | 不能伪造付款，但可以拖延提交，所以付款带截止时间 |
-| 服务端宕机 | 用户仍可直接在合约上取款和撤销 |
-| 用户付款前把钱取走 | 付款失败，文章不会给出 |
-| 文章给出后发生更深的重组 | 自动重新提交；仍失败则商家承担这笔小额损失 |
-| 撤销和付款同时上链 | 先打包的生效，撤销前已打包的付款不退 |
+| The session key is stolen | The thief can send what is left of the limit to the chosen payee, and nothing else. The owner can revoke it |
+| The server is malicious | It can't forge a payment. It can delay one, which is why payments have a deadline |
+| The server is down | Withdrawing and revoking still work, directly on the contract |
+| The buyer withdraws before paying | The payment fails and the article stays closed |
+| The buyer pays too little for an order, directly on the contract | The order can't be used, and the article stays closed |
+| A reorg goes deeper than the confirmations we wait for | The payment is sent again. If that fails, the shop has given away an article |
+| A payment and a cancellation are sent at the same time | Whichever is mined first counts |
 
-## 测试
+## Left out
 
-- **合约：** 单元测试加模糊测试。不变量测试覆盖四条：金库持币不少于用户余额之和；任何授权的花费不超过总额上限；同一订单最多扣一次；撤销或过期后花费不再增加。
-- **服务端：** 对着真实的本地链测重组、重复事件、写到一半崩溃、广播后崩溃、重复付款。
-- **端到端：** 用浏览器自动走一遍完整流程，包括触发重组。
-- **CI：** 以上全部运行，服务端测试再对真正的 PostgreSQL 跑一遍。
-
-## 怎么跑
-
-`pnpm install`，然后 `pnpm dev`，一条命令启动本地链、部署、服务端和网页。需要预装 Foundry 和 pnpm。
-
-- **数据库：** 默认用内嵌的 PostgreSQL（PGlite），不用装数据库或 Docker；设了 `DATABASE_URL` 就连真正的 PostgreSQL。
-- **Node：** 版本固定在项目里，由 pnpm 自动下载，不影响系统。
-
-```
-contracts/   合约、测试、部署脚本
-server/      索引、代付、接口
-web/         网页
-scripts/     一键启动、从合约生成类型
-```
-
-## 第一版不做
-
-- 主网部署和安全审计。README 会写明代码未经审计，不要放真钱。
-- 多币种、手续费、退款、转账扣费类代币。
-- 代付交易卡住时自动加 gas，多个服务端实例同时代付。
-- 海量历史区块的快速回填。
-- 公开的在线演示。跑通之后再决定要不要上测试网。
-
-许可证：MIT。
+- An audit, and deployment to a public network.
+- More than one token, fees, refunds, and tokens that take a cut of transfers.
+- Raising the gas price of a transaction that is stuck, and running more than one relayer.
+- Fast indexing of a long history. It reads one block at a time.
+- Limits on how many orders or requests one visitor can make.
