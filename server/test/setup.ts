@@ -27,7 +27,7 @@ const freePort = () =>
   });
 
 /** In-memory by default. With TEST_DATABASE_URL, a fresh schema on that Postgres server. */
-async function testDb() {
+export async function testDb() {
   const url = process.env.TEST_DATABASE_URL;
   if (!url) return openDb();
   const schema = `test_${randomBytes(6).toString("hex")}`;

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { sessionVaultAbi } from "@vault/contracts";
 import { deployLocal } from "@vault/contracts/local";
+import type { Chain } from "../src/chain.ts";
 import type { Db } from "../src/db.ts";
-import { Indexer } from "../src/indexer.ts";
+import { Indexer, NEAR_HEAD } from "../src/indexer.ts";
 import { balanceOf, historyOf, totalBalances } from "../src/ledger.ts";
-import { createWorld, localAccounts, type World } from "./setup.ts";
+import { createWorld, localAccounts, testDb, type World } from "./setup.ts";
 
 const { reader, other, payee } = localAccounts;
 let w: World;
@@ -140,4 +141,141 @@ test("ignores another vault's events", async () => {
   await w.send(reader, { address: stranger.vault, functionName: "deposit", args: [5n] });
   await w.indexer.sync();
   expect(await balance(reader)).toBe("0");
+});
+
+describe("when far behind", () => {
+  /** The same chain, with a hook before each request the indexer makes, and one that can change the answer. */
+  const watched = (before: (method: string) => unknown, answer = (_method: string, value: unknown) => value): Chain => ({
+    ...w.chain,
+    client: new Proxy(w.chain.client, {
+      get(client, name) {
+        const value = Reflect.get(client, name);
+        if (typeof value !== "function") return value;
+        return async (...args: unknown[]) => {
+          await before(String(name));
+          return answer(String(name), await value(...args));
+        };
+      },
+    }),
+  });
+
+  /** Everything the ledger is made of. Blocks without events are left out: ranges don't store them. */
+  const contents = async (db: Db) => ({
+    tip: (await db.query("select number, hash from blocks order by number desc limit 1"))[0],
+    events: await db.query("select e.*, b.hash, b.parent_hash from events e join blocks b on b.number = e.block_number order by 1, 2"),
+    entries: await db.query("select * from entries order by 1, 2, 3"),
+  });
+
+  test("reading ranges gives the same ledger as reading every block, with far fewer requests", async () => {
+    for (let i = 1; i <= 4; i++) {
+      await w.deposit(reader, BigInt(i) * 1000n);
+      await w.deposit(other, 5n);
+      await w.withdraw(reader, 10n);
+      await w.mine(120);
+    }
+
+    let single = 0;
+    const slow = new Indexer(w.db, watched(() => single++), w.vault, { startBlock: 1 });
+    while ((await slow.step()) !== "idle");
+    const expected = await contents(w.db);
+    expect(expected.events).toHaveLength(12);
+
+    const counts: Record<number, number> = {};
+    for (const logRange of [2, 7, 100, 1000]) {
+      const db = await testDb();
+      counts[logRange] = 0;
+      await new Indexer(db, watched(() => counts[logRange]!++), w.vault, { startBlock: 1, logRange }).sync();
+      expect(await contents(db)).toEqual(expected);
+      await db.close();
+    }
+    // The blocks near the head take three requests each. All the others together take a handful.
+    expect(counts[1000]).toBeLessThan(NEAR_HEAD * 3 + 30);
+    expect(single).toBeGreaterThan(1000);
+  });
+
+  test("a crash halfway through a range leaves nothing of it behind", async () => {
+    await w.deposit(reader, 1_000n);
+    await w.deposit(reader, 2_000n);
+    await w.deposit(reader, 3_000n);
+    await w.mine(NEAR_HEAD);
+    let writes = 0;
+    const crashing: Db = {
+      ...w.db,
+      transaction: (fn) =>
+        w.db.transaction((tx) =>
+          fn({
+            query: (sql, params) => {
+              if (sql.startsWith("insert into entries") && ++writes === 3) throw new Error("crash");
+              return tx.query(sql, params);
+            },
+          }),
+        ),
+    };
+    await expect(new Indexer(crashing, w.chain, w.vault, { startBlock: 1 }).sync()).rejects.toThrow("crash");
+    expect(await w.db.query("select * from events")).toEqual([]);
+
+    await new Indexer(w.db, w.chain, w.vault, { startBlock: 1 }).sync();
+    await expectLedgerToMatchChain();
+    expect(await balance(reader)).toBe("6000");
+  });
+
+  test("recovers when blocks read as a range are replaced later", async () => {
+    await w.deposit(reader, 1_000n);
+    await w.mine(20);
+    await w.deposit(reader, 2_000n);
+    await w.mine(NEAR_HEAD + 10);
+    await w.indexer.sync();
+    expect(await balance(reader)).toBe("3000");
+    await w.reorg(NEAR_HEAD + 15);
+    await expectLedgerToMatchChain();
+    expect(await balance(reader)).toBe("1000");
+  });
+
+  test("throws away a range if its blocks are replaced while it is read", async () => {
+    await w.deposit(reader, 1_000n);
+    await w.mine(20);
+    await w.deposit(reader, 2_000n);
+    await w.mine(NEAR_HEAD + 10);
+    let reading: "range" | "logs" | undefined;
+    let replaced = false;
+    const chain = watched(async (method) => {
+      if (method === "getBlockNumber") reading ??= "range";
+      else if (reading === "range" && method === "getLogs") reading = "logs";
+      else if (reading === "logs" && !replaced) {
+        replaced = true;
+        await w.reorg(NEAR_HEAD + 15);
+      }
+    });
+    await new Indexer(w.db, chain, w.vault, { startBlock: 1 }).sync();
+    expect(replaced).toBe(true);
+    await expectLedgerToMatchChain();
+    expect(await balance(reader)).toBe("1000");
+  });
+
+  test("never writes a range answered by a node that was briefly on another fork", async () => {
+    await w.deposit(reader, 1_000n);
+    await w.mine(NEAR_HEAD + 10);
+    let reading = false;
+    let onFork = false;
+    let forks = 0;
+    const chain = watched(
+      (method) => void (reading ||= method === "getBlockNumber"),
+      (method, value) => {
+        if (reading && method === "getLogs" && forks === 0) {
+          forks++;
+          onFork = true;
+          return [];
+        }
+        if (!onFork) return value;
+        onFork = false;
+        return { ...(value as object), hash: `0x${"f".repeat(64)}` };
+      },
+    );
+    const removed: unknown[] = [];
+    await new Indexer(w.db, chain, w.vault, { startBlock: 1, onRollback: (block) => removed.push(block) }).sync();
+    expect(forks).toBe(1);
+    expect(removed).toEqual([]); // Writing it and undoing it afterwards would also end up right, but not in between.
+    await expectLedgerToMatchChain();
+    expect(await balance(reader)).toBe("1000");
+  });
 });

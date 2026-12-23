@@ -13,6 +13,7 @@ export type ServerOptions = {
   relayerAccount: LocalAccount;
   startBlock: number;
   confirmations: number;
+  logRange?: number;
   pollMs: number;
   devTools?: boolean;
   logLevel?: string;
@@ -34,6 +35,7 @@ export function createServer(o: ServerOptions) {
   });
   const indexer = new Indexer(o.db, o.chain, o.vault, {
     startBlock: o.startBlock,
+    logRange: o.logRange,
     onRollback: (block) => app.log.info({ block: block.number, hash: block.hash }, "block replaced, rolled back"),
   });
   if (o.devTools) registerDevTools(app, o.chain, o.relayerAccount.address);

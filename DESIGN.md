@@ -45,6 +45,23 @@ is the new block's parent. If not, it removes its newest block and looks again.
 - Balances are never stored. They are the sum of `entries`, and entries are deleted with their block.
 - A lock in the database means that two indexers can run by accident without counting anything twice.
 
+**Catching up.** When it is more than 64 blocks behind the head, it asks for the logs of up to 1,000 blocks at once
+(`LOG_RANGE`; some RPC providers allow fewer). The last 64 blocks are still read one at a time.
+
+- Logs for a range can't be requested by hash. So it reads the last block of the range before and after the logs, and
+  checks the hash of every block that has events. If anything changed in between, the range is thrown away.
+- A range is one database transaction, like a block. Only blocks with events and the last block of the range get a row.
+- If a reorg does reach a range, it removes rows until it finds a block that is still on the chain, and reads on from
+  there.
+
+Requests to index 10,003 blocks on a local chain, 20 of them with a deposit. All three produce the same ledger:
+
+| | Requests |
+|---|---|
+| One block at a time | 30,010 |
+| `LOG_RANGE=100` | 617 |
+| `LOG_RANGE=1000` | 257, of which about 190 are for the last 64 blocks |
+
 `GET /health` compares the sum of the ledger with the contract's own total at the same block, and returns 503 if they
 differ.
 
@@ -99,5 +116,4 @@ of the token. Amounts are strings of whole token units.
 - An audit, and deployment to a public network.
 - More than one token, fees, refunds, and tokens that take a cut of transfers.
 - Raising the gas price of a transaction that is stuck, and running more than one relayer.
-- Fast indexing of a long history. It reads one block at a time.
 - Limits on how many orders or requests one visitor can make.
