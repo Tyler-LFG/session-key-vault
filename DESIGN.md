@@ -89,6 +89,22 @@ refuse costs nothing.
 | `GET /accounts/:address/history` | Entries, newest first, with a cursor |
 | `GET /health` | Indexing progress, and whether the ledger matches the chain |
 
+**Limits.** One visitor can send 30 orders and 30 payments a minute (`RATE_LIMIT`). After that the answer is 429, with
+`Retry-After` saying how many seconds to wait. A refused request isn't counted against them.
+
+- A visitor is an IPv4 address, or a /64 of IPv6 addresses.
+- The counts are in memory. A restart forgets them, and a second server would count separately.
+- This stops one visitor from filling the database or keeping the RPC busy. It doesn't stop an attack from many addresses.
+
+**Behind a reverse proxy** every request seems to come from the proxy, so all visitors would share one limit. Set
+`TRUST_PROXY` to the address of everything in between, the web app included, such as `TRUST_PROXY=127.0.0.1,10.0.0.0/8`.
+The visitor is then the last address in `X-Forwarded-For` that isn't one of them. Addresses further left are ignored,
+because the visitor can write anything there.
+
+The web app passes `X-Forwarded-For` on as it received it. So the proxy in front of it has to add the visitor's
+address, as nginx does with `$proxy_add_x_forwarded_for`. If visitors reach the web app directly, leave `TRUST_PROXY`
+unset, or they can invent an address and avoid the limit.
+
 Order ids are public once they are on the chain, so an id alone doesn't unlock anything. The server stores only a hash
 of the token. Amounts are strings of whole token units.
 
@@ -116,4 +132,4 @@ of the token. Amounts are strings of whole token units.
 - An audit, and deployment to a public network.
 - More than one token, fees, refunds, and tokens that take a cut of transfers.
 - Raising the gas price of a transaction that is stuck, and running more than one relayer.
-- Limits on how many orders or requests one visitor can make.
+- Limits on reading, and protection against a flood of requests from many addresses.

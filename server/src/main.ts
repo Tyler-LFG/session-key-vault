@@ -21,6 +21,8 @@ const env = z
     POLL_MS: z.coerce.number().int().min(50).default(1000),
     PORT: z.coerce.number().int().default(4000),
     HOST: z.string().default("127.0.0.1"),
+    RATE_LIMIT: z.coerce.number().int().min(1).max(60_000).default(30),
+    TRUST_PROXY: z.string().min(1).optional(),
     DATABASE_URL: z.string().optional(),
     DEV_TOOLS: flag,
     LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
@@ -59,6 +61,8 @@ const server = createServer({
   logRange: c.LOG_RANGE,
   pollMs: c.POLL_MS,
   devTools: c.DEV_TOOLS,
+  rateLimit: c.RATE_LIMIT,
+  trustProxy: c.TRUST_PROXY,
   logLevel: c.LOG_LEVEL,
 });
 

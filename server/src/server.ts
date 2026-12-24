@@ -16,6 +16,8 @@ export type ServerOptions = {
   logRange?: number;
   pollMs: number;
   devTools?: boolean;
+  rateLimit?: number;
+  trustProxy?: string;
   logLevel?: string;
 };
 
@@ -31,6 +33,8 @@ export function createServer(o: ServerOptions) {
     confirmations: o.confirmations,
     wake: () => nudge(),
     devTools: o.devTools ?? false,
+    rateLimit: o.rateLimit,
+    trustProxy: o.trustProxy,
     logLevel: o.logLevel,
   });
   const indexer = new Indexer(o.db, o.chain, o.vault, {

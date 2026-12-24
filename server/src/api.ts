@@ -1,12 +1,13 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { grantIdOf, sessionVaultAbi } from "@vault/contracts";
-import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { isAddress, isAddressEqual, type Address, type Hex } from "viem";
 import { z } from "zod";
 import { articleBySlug, articles } from "./articles.ts";
 import type { Chain, Vault } from "./chain.ts";
 import type { Db } from "./db.ts";
 import { balanceOf, historyOf, paymentDepth, totalBalances } from "./ledger.ts";
+import { RateLimit, visitorOf } from "./rate-limit.ts";
 import { PaymentRejected, type Relayer } from "./relayer.ts";
 
 export type ApiOptions = {
@@ -18,6 +19,10 @@ export type ApiOptions = {
   /** Called when there is new work, so that a payment does not wait for the next poll. */
   wake: () => void;
   devTools: boolean;
+  /** How many orders, and separately how many payments, one visitor can send a minute. Leave out for no limit. */
+  rateLimit?: number;
+  /** Addresses of the reverse proxies in front, separated by commas. Only they are believed about who is asking. */
+  trustProxy?: string;
   /** Leave out for no logs at all. */
   logLevel?: string;
 };
@@ -64,7 +69,11 @@ type Order = { id: Hex; article: string; price: string; token_hash: string };
 
 export function createApi(options: ApiOptions): FastifyInstance {
   const { db, chain, vault, relayer, confirmations } = options;
-  const app = Fastify({ logger: options.logLevel ? { level: options.logLevel } : false, bodyLimit: 32 * 1024 });
+  const app = Fastify({
+    logger: options.logLevel ? { level: options.logLevel } : false,
+    bodyLimit: 32 * 1024,
+    trustProxy: options.trustProxy ?? false,
+  });
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof HttpError) {
@@ -85,6 +94,21 @@ export function createApi(options: ApiOptions): FastifyInstance {
     request.log.error(error);
     return reply.status(500).send({ error: { code: "Internal", message: "Something went wrong on the server." } });
   });
+
+  /** Runs before the body is read, so that a refused request costs next to nothing. */
+  const limited = () => {
+    if (options.rateLimit === undefined) return {};
+    const limit = new RateLimit(options.rateLimit);
+    return {
+      onRequest: async (request: FastifyRequest, reply: FastifyReply) => {
+        const seconds = limit.take(visitorOf(request.ip));
+        if (seconds === 0) return;
+        reply.header("retry-after", seconds);
+        const wait = seconds === 1 ? "1 second" : `${seconds} seconds`;
+        throw new HttpError(429, "TooManyRequests", `Too many requests. Try again in ${wait}.`);
+      },
+    };
+  };
 
   const findOrder = async (request: FastifyRequest): Promise<Order> => {
     const { id } = z.object({ id: bytes32 }).parse(request.params);
@@ -136,7 +160,7 @@ export function createApi(options: ApiOptions): FastifyInstance {
     articles: articles.map(({ slug, title, summary, price }) => ({ slug, title, summary, price: price.toString() })),
   }));
 
-  app.post("/orders", async (request, reply) => {
+  app.post("/orders", limited(), async (request, reply) => {
     const { article: slug } = z.object({ article: z.string().max(100) }).parse(request.body);
     const article = articleBySlug(slug);
     if (!article) throw new HttpError(404, "ArticleNotFound", "There is no article with this name.");
@@ -155,7 +179,7 @@ export function createApi(options: ApiOptions): FastifyInstance {
 
   app.get("/orders/:id", async (request) => describe(await findOrder(request), request));
 
-  app.post("/orders/:id/pay", async (request, reply) => {
+  app.post("/orders/:id/pay", limited(), async (request, reply) => {
     const order = await findOrder(request);
     const body = payBody.parse(request.body);
     if (!isAddressEqual(body.grant.payee, vault.payee)) {
