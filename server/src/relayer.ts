@@ -109,20 +109,26 @@ export class Relayer {
     for (const payment of queued) await this.#send(payment);
   }
 
-  /** Looks at every payment we sent that has no matching event in the chain as indexed so far. */
+  /**
+   * Looks at every payment we sent that has no matching event in the chain as indexed so far. Also at those
+   * that do have one but still hold a nonce, because someone else submitted them first: until our own
+   * transaction is mined too, nothing after it can be.
+   */
   async #followUp(): Promise<void> {
-    const open = await this.#db.query<Payment>(
-      `select p.* from payments p join orders o on o.id = p.order_id
-       where p.status = 'sent' and not exists (
-         select 1 from events e
-         where e.kind = 'spend' and e.order_id = p.order_id and e.account = p.owner
-           and e.payee = $1 and e.amount = o.price)
-       order by p.nonce`,
-      [this.#vault.payee.toLowerCase()],
-    );
-    if (open.length === 0) return;
-
     const used = await this.#chain.client.getTransactionCount({ address: this.#account.address });
+    const open = await this.#db.query<Payment & { settled: boolean }>(
+      `select * from (
+         select p.*, exists (
+           select 1 from events e
+           where e.kind = 'spend' and e.order_id = p.order_id and e.account = p.owner
+             and e.payee = $1 and e.amount = o.price) as settled
+         from payments p join orders o on o.id = p.order_id
+         where p.status = 'sent') as sent
+       where not settled or nonce >= $2
+       order by nonce`,
+      [this.#vault.payee.toLowerCase(), used],
+    );
+
     let expected = used;
     for (const payment of open) {
       const nonce = Number(payment.nonce);
@@ -130,13 +136,13 @@ export class Relayer {
       if (receipt) {
         // Our transaction is in a block. If the index has not reached that block yet, wait for it. If it
         // has, and there is still no event, the transaction reverted.
-        if (receipt.status === "reverted" && (await this.#indexedUpTo()) >= receipt.blockNumber) {
+        if (!payment.settled && receipt.status === "reverted" && (await this.#indexedUpTo()) >= receipt.blockNumber) {
           await this.#requeue(payment);
         }
       } else if (nonce < used || nonce > expected) {
         // Another transaction took this nonce, or a reorg removed one before it. This payment can never be
         // mined as signed, so sign it again. The vault charges an order at most once, even if both land.
-        await this.#requeue(payment);
+        if (!payment.settled) await this.#requeue(payment);
       } else {
         await this.#broadcast(payment.raw_tx!, payment.tx_hash!);
         expected = nonce + 1;

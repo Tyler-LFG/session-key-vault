@@ -78,6 +78,28 @@ test("someone else submitting the payment first still counts as paid", async () 
   expect(await w.onChain(payee)).toBe(PRICE);
 });
 
+test("a payment that someone else submitted first does not block later ones", async () => {
+  const id = await w.newOrder(PRICE);
+  const card = await w.signGrant(reader);
+  const p = await card.pay(id, PRICE);
+  const dying = dyingRelayer();
+  await dying.accept(p);
+  await expect(w.pump(dying)).rejects.toThrow("power cut"); // signed with our next nonce, but never sent
+  await w.send(other, {
+    functionName: "spend",
+    args: [p.grant, p.ownerSignature, { grantId: p.grantId, orderId: id, amount: PRICE, deadline: p.deadline }, p.keySignature],
+  });
+  await w.indexer.sync();
+
+  const later = await w.newOrder(PRICE);
+  await w.relayer.accept(await card.pay(later, PRICE));
+  await w.pump();
+  await w.pump();
+  expect(await depth(later)).toBeGreaterThan(0);
+  expect((await w.relayer.status(id))!.status).toBe("sent");
+  expect(await w.onChain(payee)).toBe(PRICE * 2n);
+});
+
 test("a payment removed by a reorg is sent again", async () => {
   const id = await w.newOrder(PRICE);
   await w.relayer.accept(await (await w.signGrant(reader)).pay(id, PRICE));

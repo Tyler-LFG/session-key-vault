@@ -76,7 +76,8 @@ refuse costs nothing.
 - If a reorg also removed the deposit that a payment draws on, the payment waits for the deposit to come back, until its
   deadline.
 - Success is decided by the `Spent` event, not by the relayer's own transaction, because someone else can submit the
-  same payment first.
+  same payment first. Our own transaction is still sent in that case. It fails, but it uses up its nonce, and until
+  then nothing after it could be mined.
 
 ## The API
 
