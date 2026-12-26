@@ -72,6 +72,10 @@ There is no undo code to get wrong.
 again instead of making another. If a transaction can never be mined, the payment does get a new one, and the contract
 still charges the order once.
 
+**Getting stuck.** Transactions are mined in order, so one that pays too little for gas holds up every payment after
+it. The relayer replaces it with one that pays more. The old one can still be mined first, so the server keeps track of
+both.
+
 [DESIGN.md](DESIGN.md) has the rest: what each part guarantees, what happens when things go wrong, and what was left
 out.
 
@@ -80,7 +84,7 @@ out.
 | | What they check | Run |
 |---|---|---|
 | Contract | Unit and fuzz tests, plus four invariants over random sequences of calls | `pnpm test:contracts` |
-| Server | Replaced blocks, crashes, double payments and front-running, against a real local chain | `pnpm test:server` |
+| Server | Replaced blocks, crashes, stuck transactions, double payments and front-running, against a real local chain | `pnpm test:server` |
 | Browser | Pay, cancel, withdraw, and replace blocks in the middle | `pnpm test:e2e` |
 
 The browser tests need a browser. Either run `pnpm --filter @vault/web exec playwright install chromium` first, or use

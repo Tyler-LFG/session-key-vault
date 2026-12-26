@@ -65,6 +65,9 @@ create table if not exists payments (
   error      text,
   created_at timestamptz not null default now()
 );
+-- Added later, so that a database made by an earlier version gets them too.
+alter table payments add column if not exists sent_block bigint not null default 0;
+alter table payments add column if not exists replaced text[] not null default '{}';
 create index if not exists payments_by_status on payments (status, created_at);
 `;
 

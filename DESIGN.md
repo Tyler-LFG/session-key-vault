@@ -70,7 +70,8 @@ differ.
 It submits payments and pays the gas. Before accepting one it simulates the call, so a payment that the vault would
 refuse costs nothing.
 
-- The signed transaction is saved before it is sent. After a crash, the same transaction is sent again.
+- The signed transaction is saved before it is sent. After a crash, the same transaction is sent again. If the server
+  was down for so long that it counts as stuck, see below, it is sent with a higher fee and the same nonce.
 - A transaction that a reorg removed is sent again. If its nonce can't be used any more, the payment is signed again as
   a new transaction. That is safe because the contract charges an order once.
 - If a reorg also removed the deposit that a payment draws on, the payment waits for the deposit to come back, until its
@@ -78,6 +79,16 @@ refuse costs nothing.
 - Success is decided by the `Spent` event, not by the relayer's own transaction, because someone else can submit the
   same payment first. Our own transaction is still sent in that case. It fails, but it uses up its nonce, and until
   then nothing after it could be mined.
+
+**Transactions that get stuck.** Transactions are mined in nonce order, so one that offers too little holds up all the
+later ones. If the first in line hasn't been mined after 5 blocks (`STUCK_AFTER`), it is replaced by one with the same
+nonce that pays at least 12.5% more. Nodes refuse a replacement that raises the price by less than 10%.
+
+- Only one transaction can use a nonce, so either the old or the new one is mined, never both.
+- The old one can still win. Its hash is kept, so when it is mined the relayer knows it as its own.
+- Only the first in line is replaced. The ones behind it may be fine and just waiting.
+- It never offers more than 100 gwei (`MAX_FEE_GWEI`). While the network asks for more, new payments wait in the queue
+  until their deadline, and a transaction that is already out stays as it is.
 
 ## The API
 
@@ -125,6 +136,7 @@ of the token. Amounts are strings of whole token units.
 | The server is down | Withdrawing and revoking still work, directly on the contract |
 | The buyer withdraws before paying | The payment fails and the article stays closed |
 | The buyer pays too little for an order, directly on the contract | The order can't be used, and the article stays closed |
+| Gas gets more expensive after a payment was sent | It is sent again with a higher fee, up to a limit |
 | A reorg goes deeper than the confirmations we wait for | The payment is sent again. If that fails, the shop has given away an article |
 | A payment and a cancellation are sent at the same time | Whichever is mined first counts |
 
@@ -132,5 +144,5 @@ of the token. Amounts are strings of whole token units.
 
 - An audit, and deployment to a public network.
 - More than one token, fees, refunds, and tokens that take a cut of transfers.
-- Raising the gas price of a transaction that is stuck, and running more than one relayer.
+- Running more than one relayer.
 - Limits on reading, and protection against a flood of requests from many addresses.

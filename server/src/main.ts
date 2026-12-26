@@ -1,3 +1,4 @@
+import { parseGwei } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { z } from "zod";
 import { connect, type Address, type Hex } from "./chain.ts";
@@ -23,6 +24,13 @@ const env = z
     HOST: z.string().default("127.0.0.1"),
     RATE_LIMIT: z.coerce.number().int().min(1).max(60_000).default(30),
     TRUST_PROXY: z.string().min(1).optional(),
+    STUCK_AFTER: z.coerce.number().int().min(1).default(5),
+    MAX_FEE_GWEI: z
+      .string()
+      .regex(/^\d+(\.\d{1,9})?$/, "must be a number with at most 9 decimals")
+      .default("100")
+      .transform((v) => parseGwei(v))
+      .refine((v) => v > 0n, "must be more than 0"),
     DATABASE_URL: z.string().optional(),
     DEV_TOOLS: flag,
     LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
@@ -63,6 +71,7 @@ const server = createServer({
   devTools: c.DEV_TOOLS,
   rateLimit: c.RATE_LIMIT,
   trustProxy: c.TRUST_PROXY,
+  relayer: { stuckAfter: c.STUCK_AFTER, maxFeePerGas: c.MAX_FEE_GWEI },
   logLevel: c.LOG_LEVEL,
 });
 

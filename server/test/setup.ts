@@ -11,7 +11,7 @@ import {
 } from "@vault/contracts";
 import { deployLocal, localAccounts, startAnvil } from "@vault/contracts/local";
 import pg from "pg";
-import type { Hex, LocalAccount } from "viem";
+import { parseGwei, type Hex, type LocalAccount } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { connect } from "../src/chain.ts";
 import { openDb } from "../src/db.ts";
@@ -85,6 +85,15 @@ export async function createWorld() {
     onChain: (account: { address: Hex }) =>
       client.readContract({ address: vault.address, abi: sessionVaultAbi, functionName: "balanceOf", args: [account.address] }),
     mine: (blocks: number) => client.mine({ blocks }),
+    /** Mines blocks that cost too much for any transaction waiting now. Anvil forgets those, so they are put back. */
+    async mineTooExpensive(blocks: number, waiting: Hex[]) {
+      for (let i = 0; i < blocks; i++) {
+        await client.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei("50") });
+        await client.mine({ blocks: 1 });
+      }
+      await client.setNextBlockBaseFeePerGas({ baseFeePerGas: 1n });
+      for (const serializedTransaction of waiting) await client.sendRawTransaction({ serializedTransaction });
+    },
     /** Replaces the newest `depth` blocks with empty ones. Their transactions are gone. */
     reorg: (depth: number) => client.request({ method: "anvil_reorg", params: [depth, []] } as never),
 

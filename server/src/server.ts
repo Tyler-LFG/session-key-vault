@@ -4,7 +4,7 @@ import type { Chain, Vault } from "./chain.ts";
 import type { Db } from "./db.ts";
 import { registerDevTools } from "./dev-tools.ts";
 import { Indexer } from "./indexer.ts";
-import { Relayer } from "./relayer.ts";
+import { Relayer, type RelayerOptions } from "./relayer.ts";
 
 export type ServerOptions = {
   db: Db;
@@ -18,12 +18,13 @@ export type ServerOptions = {
   devTools?: boolean;
   rateLimit?: number;
   trustProxy?: string;
+  relayer?: RelayerOptions;
   logLevel?: string;
 };
 
 /** Wires the parts together. One loop does all the chain work, so indexing and relaying never overlap. */
 export function createServer(o: ServerOptions) {
-  const relayer = new Relayer(o.db, o.chain, o.vault, o.relayerAccount);
+  const relayer = new Relayer(o.db, o.chain, o.vault, o.relayerAccount, o.relayer);
   let nudge = () => {};
   const app = createApi({
     db: o.db,

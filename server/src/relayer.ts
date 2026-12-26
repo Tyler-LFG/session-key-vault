@@ -7,6 +7,8 @@ import {
   decodeFunctionData,
   encodeFunctionData,
   keccak256,
+  parseGwei,
+  parseTransaction,
   type Hex,
   type LocalAccount,
 } from "viem";
@@ -17,6 +19,19 @@ import type { Db } from "./db.ts";
 const GAS_LIMIT = 500_000n;
 const MAX_ATTEMPTS = 5;
 
+/** Nodes only accept a replacement that pays at least 10% more, in both fee fields. This is 12.5%. */
+const raised = (fee: bigint) => (fee * 9n) / 8n + 1n;
+const max = (a: bigint, b: bigint) => (a > b ? a : b);
+
+type Fees = { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
+
+export type RelayerOptions = {
+  /** Pay more for a transaction that is next in line but hasn't been mined for this many blocks. */
+  stuckAfter?: number;
+  /** Never offer more than this per unit of gas, in wei. */
+  maxFeePerGas?: bigint;
+};
+
 type Payment = {
   order_id: string;
   owner: string;
@@ -26,6 +41,10 @@ type Payment = {
   nonce: string | number | null;
   raw_tx: Hex | null;
   tx_hash: Hex | null;
+  /** The block that was newest when `raw_tx` was signed. */
+  sent_block: string | number;
+  /** Hashes of cheaper versions of this transaction, with the same nonce. Any one of them can still be mined. */
+  replaced: Hex[];
   error: string | null;
 };
 
@@ -42,20 +61,25 @@ export class PaymentRejected extends Error {
  * Submits signed payments and pays their gas.
  *
  * Every transaction is signed and saved before it is broadcast. After a crash the same bytes go out again,
- * so a restart cannot turn one payment into two. Whether an order is paid is never decided here: that is
- * read from `Spent` events, because anyone may submit a signed payment and beat us to it.
+ * so a restart cannot turn one payment into two. A transaction that is stuck is replaced by one that pays
+ * more and has the same nonce, so at most one of them can be mined. Whether an order is paid is never
+ * decided here: that is read from `Spent` events, because anyone may submit a signed payment and beat us to it.
  */
 export class Relayer {
   readonly #db: Db;
   readonly #chain: Chain;
   readonly #vault: Vault;
   readonly #account: LocalAccount;
+  readonly #stuckAfter: number;
+  readonly #maxFeePerGas: bigint;
 
-  constructor(db: Db, chain: Chain, vault: Vault, account: LocalAccount) {
+  constructor(db: Db, chain: Chain, vault: Vault, account: LocalAccount, options: RelayerOptions = {}) {
     this.#db = db;
     this.#chain = chain;
     this.#vault = vault;
     this.#account = account;
+    this.#stuckAfter = options.stuckAfter ?? 5;
+    this.#maxFeePerGas = options.maxFeePerGas ?? parseGwei("100");
   }
 
   /**
@@ -91,7 +115,7 @@ export class Relayer {
       `insert into payments (order_id, owner, calldata, status) values ($1, $2, $3, 'queued')
        on conflict (order_id) do update
          set owner = excluded.owner, calldata = excluded.calldata, status = 'queued',
-             attempts = 0, nonce = null, raw_tx = null, tx_hash = null, error = null
+             attempts = 0, nonce = null, raw_tx = null, tx_hash = null, replaced = '{}', error = null
          where payments.status = 'failed'`,
       [p.orderId, p.grant.owner.toLowerCase(), calldata],
     );
@@ -132,7 +156,7 @@ export class Relayer {
     let expected = used;
     for (const payment of open) {
       const nonce = Number(payment.nonce);
-      const receipt = await this.#receipt(payment.tx_hash!);
+      const receipt = await this.#anyReceipt(payment);
       if (receipt) {
         // Our transaction is in a block. If the index has not reached that block yet, wait for it. If it
         // has, and there is still no event, the transaction reverted.
@@ -144,7 +168,10 @@ export class Relayer {
         // mined as signed, so sign it again. The vault charges an order at most once, even if both land.
         if (!payment.settled) await this.#requeue(payment);
       } else {
-        await this.#broadcast(payment.raw_tx!, payment.tx_hash!);
+        // Only the first one can be stuck because of its price. The others may just be waiting for it.
+        if (nonce !== used || !(await this.#replaceIfStuck(payment))) {
+          await this.#broadcast(payment.raw_tx!, payment.tx_hash!);
+        }
         expected = nonce + 1;
       }
     }
@@ -161,8 +188,49 @@ export class Relayer {
       return this.#fail(payment, error.code);
     }
 
-    const nonce = await this.#nextNonce();
+    // Too expensive for now. It stays queued without a nonce, and fails as expired if its deadline passes.
     const fees = await this.#chain.client.estimateFeesPerGas();
+    if (fees.maxFeePerGas > this.#maxFeePerGas) return;
+
+    const nonce = await this.#nextNonce();
+    const sentBlock = await this.#chain.client.getBlockNumber();
+    const { rawTx, txHash } = await this.#sign(payment, nonce, fees);
+
+    // Save first, broadcast second.
+    await this.#db.query(
+      `update payments set status = 'sent', nonce = $2, raw_tx = $3, tx_hash = $4, sent_block = $5,
+         attempts = attempts + 1
+       where order_id = $1`,
+      [payment.order_id, nonce, rawTx, txHash, sentBlock.toString()],
+    );
+    await this.#broadcast(rawTx, txHash);
+  }
+
+  /** Signs the same payment again with a higher fee, if it has waited long enough and the limit allows it. */
+  async #replaceIfStuck(payment: Payment): Promise<boolean> {
+    const tip = await this.#chain.client.getBlockNumber();
+    if (tip - BigInt(payment.sent_block) < BigInt(this.#stuckAfter)) return false;
+
+    const old = parseTransaction(payment.raw_tx!);
+    const now = await this.#chain.client.estimateFeesPerGas();
+    const fees = {
+      maxFeePerGas: max(now.maxFeePerGas, raised(old.maxFeePerGas!)),
+      maxPriorityFeePerGas: max(now.maxPriorityFeePerGas, raised(old.maxPriorityFeePerGas ?? 0n)),
+    };
+    if (fees.maxFeePerGas > this.#maxFeePerGas) return false;
+    const { rawTx, txHash } = await this.#sign(payment, Number(payment.nonce), fees);
+
+    // Keep the old hash: a miner may already have picked that version.
+    await this.#db.query(
+      `update payments set raw_tx = $2, tx_hash = $3, sent_block = $4, replaced = array_append(replaced, tx_hash)
+       where order_id = $1`,
+      [payment.order_id, rawTx, txHash, tip.toString()],
+    );
+    await this.#broadcast(rawTx, txHash);
+    return true;
+  }
+
+  async #sign(payment: Payment, nonce: number, { maxFeePerGas, maxPriorityFeePerGas }: Fees) {
     const rawTx = await this.#account.signTransaction({
       type: "eip1559",
       chainId: this.#chain.chain.id,
@@ -170,18 +238,10 @@ export class Relayer {
       data: payment.calldata,
       gas: GAS_LIMIT,
       nonce,
-      maxFeePerGas: fees.maxFeePerGas,
-      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+      maxFeePerGas,
+      maxPriorityFeePerGas,
     });
-    const txHash = keccak256(rawTx);
-
-    // Save first, broadcast second.
-    await this.#db.query(
-      `update payments set status = 'sent', nonce = $2, raw_tx = $3, tx_hash = $4, attempts = attempts + 1
-       where order_id = $1`,
-      [payment.order_id, nonce, rawTx, txHash],
-    );
-    await this.#broadcast(rawTx, txHash);
+    return { rawTx, txHash: keccak256(rawTx) };
   }
 
   /** The first nonce that is neither used on-chain nor reserved by a payment we have already signed. */
@@ -208,6 +268,15 @@ export class Relayer {
       if (error instanceof TransactionNotFoundError) return false;
       throw error;
     }
+  }
+
+  /** The receipt of whichever version of this payment's transaction was mined. */
+  async #anyReceipt(payment: Payment) {
+    for (const hash of [payment.tx_hash!, ...payment.replaced]) {
+      const receipt = await this.#receipt(hash);
+      if (receipt) return receipt;
+    }
+    return null;
   }
 
   async #receipt(hash: Hex) {
@@ -247,7 +316,7 @@ export class Relayer {
   async #requeue(payment: Payment): Promise<void> {
     if (payment.attempts >= MAX_ATTEMPTS) return this.#fail(payment, "TooManyAttempts");
     await this.#db.query(
-      "update payments set status = 'queued', nonce = null, raw_tx = null, tx_hash = null where order_id = $1",
+      "update payments set status = 'queued', nonce = null, raw_tx = null, tx_hash = null, replaced = '{}' where order_id = $1",
       [payment.order_id],
     );
   }

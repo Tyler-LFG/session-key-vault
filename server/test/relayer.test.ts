@@ -1,9 +1,9 @@
 import { sessionVaultAbi } from "@vault/contracts";
-import { afterEach, beforeEach, expect, test } from "vitest";
-import type { Hex } from "viem";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { parseGwei, parseTransaction, type Hex } from "viem";
 import type { Chain } from "../src/chain.ts";
 import { balanceOf, paymentDepth } from "../src/ledger.ts";
-import { PaymentRejected, Relayer } from "../src/relayer.ts";
+import { PaymentRejected, Relayer, type RelayerOptions } from "../src/relayer.ts";
 import { createWorld, localAccounts, type World } from "./setup.ts";
 
 const { reader, other, payee, relayer: relayerAccount } = localAccounts;
@@ -18,12 +18,16 @@ afterEach(() => w.close());
 const depth = async (id: Hex, owner = reader) =>
   (await paymentDepth(w.db, { id, owner: owner.address, payee: payee.address, price: PRICE.toString() })).confirmations;
 
+/** The transaction that paid for an order, according to the index. */
+const paymentTx = async (id: Hex) =>
+  (await paymentDepth(w.db, { id, owner: reader.address, payee: payee.address, price: PRICE.toString() })).txHash;
+
 /** The process dies after saving a transaction and before sending it. */
-const dyingRelayer = () => {
+const dyingRelayer = (options?: RelayerOptions) => {
   const client = Object.create(w.chain.client, {
     sendRawTransaction: { value: () => Promise.reject(new Error("power cut")) },
   });
-  return new Relayer(w.db, { ...w.chain, client } as Chain, w.vault, relayerAccount);
+  return new Relayer(w.db, { ...w.chain, client } as Chain, w.vault, relayerAccount, options);
 };
 
 test("submits a payment and pays the gas", async () => {
@@ -43,11 +47,25 @@ test("after a crash it sends the same transaction, not a second one", async () =
   expect(saved.status).toBe("sent");
   expect(await depth(id)).toBe(0);
 
-  await w.mine(10); // gas prices move, so signing again would give a different transaction
+  await w.mine(3); // gas prices move, so signing again would give a different transaction
   await w.pump(new Relayer(w.db, w.chain, w.vault, relayerAccount));
   expect((await w.relayer.status(id))!.tx_hash).toBe(saved.tx_hash);
   expect(await depth(id)).toBe(1);
   await w.pump();
+  expect(await w.onChain(payee)).toBe(PRICE);
+});
+
+test("after a long time down it pays more, but still charges once", async () => {
+  const id = await w.newOrder(PRICE);
+  const dying = dyingRelayer();
+  await dying.accept(await (await w.signGrant(reader)).pay(id, PRICE));
+  await expect(w.pump(dying)).rejects.toThrow("power cut");
+  const saved = (await w.relayer.status(id))!;
+
+  await w.mine(10);
+  await w.pump();
+  expect((await w.relayer.status(id))!).toMatchObject({ nonce: saved.nonce, replaced: [saved.tx_hash] });
+  expect(await depth(id)).toBe(1);
   expect(await w.onChain(payee)).toBe(PRICE);
 });
 
@@ -211,4 +229,110 @@ test("our typed data hashes to the same grant id as the contract's", async () =>
   expect(
     await w.client.readContract({ address: w.vault.address, abi: sessionVaultAbi, functionName: "hashGrant", args: [grant] }),
   ).toBe(grantId);
+});
+
+describe("a transaction that is stuck", () => {
+  const options = { stuckAfter: 3 };
+  const patient = () => new Relayer(w.db, w.chain, w.vault, relayerAccount, options);
+  const feesOf = (raw: Hex | null) => parseTransaction(raw!) as { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
+
+  /** Sends payments for new orders. They wait in the pool, because blocks are now only mined by hand. */
+  const sendWaiting = async (count = 1) => {
+    await w.client.setAutomine(false);
+    const card = await w.signGrant(reader);
+    const ids: Hex[] = [];
+    for (let i = 0; i < count; i++) {
+      ids.push(await w.newOrder(PRICE));
+      await w.relayer.accept(await card.pay(ids[i]!, PRICE));
+    }
+    await patient().tick();
+    return Promise.all(ids.map(async (id) => ({ id, sent: (await w.relayer.status(id))! })));
+  };
+
+  test("is replaced by one that pays more, which is charged once", async () => {
+    const { id, sent } = (await sendWaiting())[0]!;
+    await w.mineTooExpensive(2, [sent.raw_tx!]);
+    await patient().tick();
+    expect((await w.relayer.status(id))!.tx_hash).toBe(sent.tx_hash); // too early
+
+    await w.mineTooExpensive(1, [sent.raw_tx!]);
+    await patient().tick();
+    const raised = (await w.relayer.status(id))!;
+    expect(raised).toMatchObject({ nonce: sent.nonce, attempts: 1, replaced: [sent.tx_hash] });
+    const [before, after] = [feesOf(sent.raw_tx), feesOf(raised.raw_tx)];
+    expect(after.maxFeePerGas * 10n).toBeGreaterThanOrEqual(before.maxFeePerGas * 11n);
+    expect(after.maxPriorityFeePerGas * 10n).toBeGreaterThanOrEqual(before.maxPriorityFeePerGas * 11n);
+
+    await patient().tick();
+    expect((await w.relayer.status(id))!.tx_hash).toBe(raised.tx_hash); // the wait starts again
+
+    await w.mine(1);
+    await w.indexer.sync();
+    await patient().tick();
+    expect(await paymentTx(id)).toBe(raised.tx_hash);
+    expect(await w.onChain(payee)).toBe(PRICE);
+    expect(await w.client.getTransactionCount({ address: relayerAccount.address })).toBe(1);
+  });
+
+  test("may still be mined after it was replaced", async () => {
+    const { id, sent } = (await sendWaiting())[0]!;
+    await w.mineTooExpensive(3, [sent.raw_tx!]);
+    // The replacement is saved but never reaches the network, so the cheaper one is mined.
+    await expect(dyingRelayer(options).tick()).rejects.toThrow("power cut");
+    const raised = (await w.relayer.status(id))!;
+    expect(raised.replaced).toEqual([sent.tx_hash]);
+    await w.mine(1);
+
+    // The index hasn't seen that block yet. The nonce is used, but not by a stranger.
+    await patient().tick();
+    expect((await w.relayer.status(id))!).toMatchObject({ status: "sent", tx_hash: raised.tx_hash });
+
+    await w.indexer.sync();
+    await patient().tick();
+    expect(await paymentTx(id)).toBe(sent.tx_hash);
+    expect((await w.relayer.status(id))!.status).toBe("sent");
+    expect(await w.onChain(payee)).toBe(PRICE);
+  });
+
+  test("is not replaced when that would cost more than the limit", async () => {
+    const { id, sent } = (await sendWaiting())[0]!;
+    const capped = new Relayer(w.db, w.chain, w.vault, relayerAccount, {
+      ...options,
+      maxFeePerGas: feesOf(sent.raw_tx).maxFeePerGas + 1n,
+    });
+    await w.mineTooExpensive(5, []);
+    await capped.tick(); // the pool lost it, so it is sent again as it was
+    expect((await w.relayer.status(id))!).toMatchObject({ tx_hash: sent.tx_hash, replaced: [] });
+    await w.mine(1);
+    await w.indexer.sync();
+    expect(await depth(id)).toBe(1);
+  });
+
+  test("is the only one replaced, not the ones waiting behind it", async () => {
+    const sent = await sendWaiting(3);
+    await w.mineTooExpensive(3, sent.map((p) => p.sent.raw_tx!));
+    await patient().tick();
+    const now = await Promise.all(sent.map((p) => w.relayer.status(p.id)));
+    expect(now.map((p) => p!.replaced.length)).toEqual([1, 0, 0]);
+    await w.mine(1);
+    await w.indexer.sync();
+    for (const { id } of sent) expect(await depth(id)).toBe(1);
+    expect(await w.onChain(payee)).toBe(PRICE * 3n);
+  });
+});
+
+test("a payment waits in the queue while gas costs more than the limit", async () => {
+  const id = await w.newOrder(PRICE);
+  await w.relayer.accept(await (await w.signGrant(reader)).pay(id, PRICE));
+  const capped = new Relayer(w.db, w.chain, w.vault, relayerAccount, { maxFeePerGas: parseGwei("20") });
+
+  await w.client.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei("50") });
+  await w.mine(1);
+  await w.pump(capped);
+  expect((await w.relayer.status(id))!).toMatchObject({ status: "queued", nonce: null, attempts: 0 });
+
+  await w.client.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei("1") });
+  await w.mine(1);
+  await w.pump(capped);
+  expect(await depth(id)).toBe(1);
 });
