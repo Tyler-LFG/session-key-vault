@@ -53,7 +53,7 @@ run("server", "server", ["src/main.ts"], {
   VAULT_ADDRESS: deployed.vault,
   TOKEN_ADDRESS: deployed.token,
   PAYEE_ADDRESS: localAccounts.payee.address,
-  RELAYER_PRIVATE_KEY: privateKeyOf(localAccounts.relayer),
+  RELAYER_PRIVATE_KEY: [localAccounts.relayer, localAccounts.relayer2].map(privateKeyOf).join(","),
   START_BLOCK: String(deployed.startBlock),
   CONFIRMATIONS: "2",
   POLL_MS: "250",

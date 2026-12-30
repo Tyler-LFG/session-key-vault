@@ -90,6 +90,18 @@ nonce that pays at least 12.5% more. Nodes refuse a replacement that raises the 
 - It never offers more than 100 gwei (`MAX_FEE_GWEI`). While the network asks for more, new payments wait in the queue
   until their deadline, and a transaction that is already out stays as it is.
 
+**Several accounts.** `RELAYER_PRIVATE_KEY` takes one key, or several separated by commas. Every account has its own
+nonces, so a stuck transaction only holds up the payments behind it on the same account.
+
+- A new payment goes to the account with the fewest transactions waiting, out of those that can pay for it. What an
+  account can pay is its balance, minus the most that its waiting transactions could cost.
+- If the node refuses what one account sends, the error is logged and the others carry on. Payments already signed by
+  that account stay with it, and it gets no new ones until the problem is gone.
+- If no account can pay for gas, payments wait in the queue until their deadline, and the server logs an error.
+- When a key is removed, the transactions it signed are still sent. They can't be given a higher fee any more, so after
+  `STUCK_AFTER` blocks another account takes over the payment. If both transactions are mined, the second one fails.
+- All accounts are used by one process. Two servers with the same keys would still get in each other's way.
+
 ## The API
 
 | Endpoint | What it does |
@@ -136,6 +148,7 @@ of the token. Amounts are strings of whole token units.
 | The server is down | Withdrawing and revoking still work, directly on the contract |
 | The buyer withdraws before paying | The payment fails and the article stays closed |
 | The buyer pays too little for an order, directly on the contract | The order can't be used, and the article stays closed |
+| One relayer account runs out of money for gas | New payments go through the other accounts, if there are any |
 | Gas gets more expensive after a payment was sent | It is sent again with a higher fee, up to a limit |
 | A reorg goes deeper than the confirmations we wait for | The payment is sent again. If that fails, the shop has given away an article |
 | A payment and a cancellation are sent at the same time | Whichever is mined first counts |
@@ -144,5 +157,5 @@ of the token. Amounts are strings of whole token units.
 
 - An audit, and deployment to a public network.
 - More than one token, fees, refunds, and tokens that take a cut of transfers.
-- Running more than one relayer.
+- Running more than one relayer process.
 - Limits on reading, and protection against a flood of requests from many addresses.

@@ -10,7 +10,8 @@ export type ServerOptions = {
   db: Db;
   chain: Chain;
   vault: Vault;
-  relayerAccount: LocalAccount;
+  /** They take turns paying for gas. One is enough. */
+  relayerAccounts: LocalAccount[];
   startBlock: number;
   confirmations: number;
   logRange?: number;
@@ -24,7 +25,10 @@ export type ServerOptions = {
 
 /** Wires the parts together. One loop does all the chain work, so indexing and relaying never overlap. */
 export function createServer(o: ServerOptions) {
-  const relayer = new Relayer(o.db, o.chain, o.vault, o.relayerAccount, o.relayer);
+  const relayer = new Relayer(o.db, o.chain, o.vault, o.relayerAccounts, {
+    onAccountError: (address, error) => app.log.error({ err: error, address }, "a relayer account has a problem"),
+    ...o.relayer,
+  });
   let nudge = () => {};
   const app = createApi({
     db: o.db,
@@ -43,7 +47,7 @@ export function createServer(o: ServerOptions) {
     logRange: o.logRange,
     onRollback: (block) => app.log.info({ block: block.number, hash: block.hash }, "block replaced, rolled back"),
   });
-  if (o.devTools) registerDevTools(app, o.chain, o.relayerAccount.address);
+  if (o.devTools) registerDevTools(app, o.chain, o.relayerAccounts.map((a) => a.address));
 
   const stopping = new AbortController();
   const loop = async () => {

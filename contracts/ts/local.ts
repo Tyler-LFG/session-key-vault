@@ -17,6 +17,7 @@ export const localAccounts = {
   payee: account(2),
   reader: account(3),
   other: account(4),
+  relayer2: account(5),
 };
 
 export const privateKeyOf = (a: { getHdKey(): { privateKey: Uint8Array | null } }): Hex =>

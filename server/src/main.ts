@@ -15,7 +15,11 @@ const env = z
     VAULT_ADDRESS: hex(20),
     TOKEN_ADDRESS: hex(20),
     PAYEE_ADDRESS: hex(20),
-    RELAYER_PRIVATE_KEY: hex(32),
+    // One key, or several separated by commas.
+    RELAYER_PRIVATE_KEY: z
+      .string()
+      .transform((v) => v.split(",").map((key) => key.trim().toLowerCase()))
+      .pipe(z.array(hex(32)).refine((keys) => new Set(keys).size === keys.length, "has the same key twice")),
     START_BLOCK: z.coerce.number().int().min(0),
     CONFIRMATIONS: z.coerce.number().int().min(1).default(5),
     LOG_RANGE: z.coerce.number().int().min(1).default(1000),
@@ -63,7 +67,7 @@ const server = createServer({
     token: c.TOKEN_ADDRESS as Address,
     payee: c.PAYEE_ADDRESS as Address,
   },
-  relayerAccount: privateKeyToAccount(c.RELAYER_PRIVATE_KEY as Hex),
+  relayerAccounts: c.RELAYER_PRIVATE_KEY.map((key) => privateKeyToAccount(key as Hex)),
   startBlock: c.START_BLOCK,
   confirmations: c.CONFIRMATIONS,
   logRange: c.LOG_RANGE,

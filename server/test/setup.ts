@@ -51,7 +51,7 @@ export async function createWorld() {
   const chain = connect(anvil.rpcUrl, 31337);
   const vault = { address: deployed.vault, token: deployed.token, payee: localAccounts.payee.address };
   const indexer = new Indexer(db, chain, vault, { startBlock: deployed.startBlock });
-  const relayer = new Relayer(db, chain, vault, localAccounts.relayer);
+  const relayer = new Relayer(db, chain, vault, [localAccounts.relayer]);
 
   const send = async (account: LocalAccount, request: object) => {
     const hash = await client.writeContract({ account, address: vault.address, abi: sessionVaultAbi, ...request } as never);

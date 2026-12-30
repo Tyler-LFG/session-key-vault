@@ -9,10 +9,11 @@ import {
   keccak256,
   parseGwei,
   parseTransaction,
+  recoverTransactionAddress,
   type Hex,
   type LocalAccount,
 } from "viem";
-import type { Chain, Vault } from "./chain.ts";
+import type { Address, Chain, Vault } from "./chain.ts";
 import type { Db } from "./db.ts";
 
 /** Generous: a first payment costs about 125k gas, and a contract wallet's signature check costs more. */
@@ -30,6 +31,19 @@ export type RelayerOptions = {
   stuckAfter?: number;
   /** Never offer more than this per unit of gas, in wei. */
   maxFeePerGas?: bigint;
+  /** Told when one account has a problem while another can carry on. If none can, `tick` throws instead. */
+  onAccountError?: (address: string, error: unknown) => void;
+};
+
+/** An account that can take a new payment, and what it has already promised. */
+type Lane = {
+  account: LocalAccount;
+  /** The lowest nonce that is not used on the chain. */
+  used: number;
+  /** Nonces of transactions that are signed but not mined. */
+  reserved: Set<number>;
+  /** What is left if every one of those costs as much as it possibly can. */
+  spare: bigint;
 };
 
 type Payment = {
@@ -38,6 +52,8 @@ type Payment = {
   calldata: Hex;
   status: "queued" | "sent" | "failed";
   attempts: number;
+  /** The account whose nonce this payment holds, in lower case. */
+  relayer: string | null;
   nonce: string | number | null;
   raw_tx: Hex | null;
   tx_hash: Hex | null;
@@ -47,6 +63,12 @@ type Payment = {
   replaced: Hex[];
   error: string | null;
 };
+
+/** Whether the index has the event that pays for order `o` with payment `p`. `$1` is the shop. */
+const SETTLED = `exists (
+  select 1 from events e
+  where e.kind = 'spend' and e.order_id = p.order_id and e.account = p.owner
+    and e.payee = $1 and e.amount = o.price)`;
 
 /** The contract would reject this payment. `code` is the name of the contract error. */
 export class PaymentRejected extends Error {
@@ -64,22 +86,28 @@ export class PaymentRejected extends Error {
  * so a restart cannot turn one payment into two. A transaction that is stuck is replaced by one that pays
  * more and has the same nonce, so at most one of them can be mined. Whether an order is paid is never
  * decided here: that is read from `Spent` events, because anyone may submit a signed payment and beat us to it.
+ *
+ * With several accounts, each has its own nonces, so a transaction that is stuck only holds up its own account.
  */
 export class Relayer {
   readonly #db: Db;
   readonly #chain: Chain;
   readonly #vault: Vault;
-  readonly #account: LocalAccount;
+  readonly #accounts: LocalAccount[];
   readonly #stuckAfter: number;
   readonly #maxFeePerGas: bigint;
+  readonly #onAccountError: (address: string, error: unknown) => void;
+  #adopted = false;
 
-  constructor(db: Db, chain: Chain, vault: Vault, account: LocalAccount, options: RelayerOptions = {}) {
+  constructor(db: Db, chain: Chain, vault: Vault, accounts: LocalAccount[], options: RelayerOptions = {}) {
+    if (accounts.length === 0) throw new Error("The relayer needs at least one account");
     this.#db = db;
     this.#chain = chain;
     this.#vault = vault;
-    this.#account = account;
+    this.#accounts = accounts;
     this.#stuckAfter = options.stuckAfter ?? 5;
     this.#maxFeePerGas = options.maxFeePerGas ?? parseGwei("100");
+    this.#onAccountError = options.onAccountError ?? (() => {});
   }
 
   /**
@@ -115,7 +143,7 @@ export class Relayer {
       `insert into payments (order_id, owner, calldata, status) values ($1, $2, $3, 'queued')
        on conflict (order_id) do update
          set owner = excluded.owner, calldata = excluded.calldata, status = 'queued',
-             attempts = 0, nonce = null, raw_tx = null, tx_hash = null, replaced = '{}', error = null
+             attempts = 0, relayer = null, nonce = null, raw_tx = null, tx_hash = null, replaced = '{}', error = null
          where payments.status = 'failed'`,
       [p.orderId, p.grant.owner.toLowerCase(), calldata],
     );
@@ -128,29 +156,72 @@ export class Relayer {
 
   /** One pass over everything unfinished. Must not run concurrently with itself. */
   async tick(): Promise<void> {
-    await this.#followUp();
+    await this.#adopt();
+    const usable: LocalAccount[] = [];
+    let failure: unknown;
+    for (const account of this.#accounts) {
+      try {
+        await this.#followUp(account.address, account);
+        usable.push(account);
+      } catch (error) {
+        failure ??= error;
+        if (this.#accounts.length > 1) this.#onAccountError(account.address, error);
+      }
+    }
+    for (const address of await this.#formerAccounts()) {
+      try {
+        await this.#followUp(address);
+      } catch (error) {
+        this.#onAccountError(address, error);
+      }
+    }
+    if (usable.length === 0) throw failure;
+
     const queued = await this.#db.query<Payment>("select * from payments where status = 'queued' order by created_at");
-    for (const payment of queued) await this.#send(payment);
+    if (queued.length === 0) return;
+    const lanes = await Promise.all(usable.map((account) => this.#lane(account)));
+    for (const payment of queued) await this.#send(payment, lanes);
+  }
+
+  /** Payments sent by a version with only one account don't say which it was. The signature does. */
+  async #adopt(): Promise<void> {
+    if (this.#adopted) return;
+    const unnamed = await this.#db.query<Payment>("select * from payments where status = 'sent' and relayer is null");
+    for (const { order_id, raw_tx } of unnamed) {
+      const from = await recoverTransactionAddress({ serializedTransaction: raw_tx as `0x02${string}` });
+      await this.#db.query("update payments set relayer = $2 where order_id = $1", [order_id, from.toLowerCase()]);
+    }
+    this.#adopted = true;
+  }
+
+  /** Accounts that we no longer have the key of, but that still have a payment under way. */
+  async #formerAccounts(): Promise<Address[]> {
+    const rows = await this.#db.query<{ relayer: Address }>(
+      `select distinct p.relayer from payments p join orders o on o.id = p.order_id
+       where p.status = 'sent' and not ${SETTLED}`,
+      [this.#vault.payee.toLowerCase()],
+    );
+    const ours = new Set(this.#accounts.map((a) => a.address.toLowerCase()));
+    return rows.map((r) => r.relayer).filter((address) => !ours.has(address));
   }
 
   /**
-   * Looks at every payment we sent that has no matching event in the chain as indexed so far. Also at those
-   * that do have one but still hold a nonce, because someone else submitted them first: until our own
-   * transaction is mined too, nothing after it can be.
+   * Looks at every payment sent from one account that has no matching event in the chain as indexed so far.
+   * Also at those that do have one but still hold a nonce, because someone else submitted them first: until
+   * our own transaction is mined too, nothing after it can be.
+   *
+   * Without `account` we can't sign for this address any more.
    */
-  async #followUp(): Promise<void> {
-    const used = await this.#chain.client.getTransactionCount({ address: this.#account.address });
+  async #followUp(address: Address, account?: LocalAccount): Promise<void> {
+    const used = await this.#chain.client.getTransactionCount({ address });
     const open = await this.#db.query<Payment & { settled: boolean }>(
       `select * from (
-         select p.*, exists (
-           select 1 from events e
-           where e.kind = 'spend' and e.order_id = p.order_id and e.account = p.owner
-             and e.payee = $1 and e.amount = o.price) as settled
+         select p.*, ${SETTLED} as settled
          from payments p join orders o on o.id = p.order_id
-         where p.status = 'sent') as sent
+         where p.status = 'sent' and p.relayer = $3) as sent
        where not settled or nonce >= $2
        order by nonce`,
-      [this.#vault.payee.toLowerCase(), used],
+      [this.#vault.payee.toLowerCase(), used, address.toLowerCase()],
     );
 
     let expected = used;
@@ -169,7 +240,11 @@ export class Relayer {
         if (!payment.settled) await this.#requeue(payment);
       } else {
         // Only the first one can be stuck because of its price. The others may just be waiting for it.
-        if (nonce !== used || !(await this.#replaceIfStuck(payment))) {
+        const stuck = nonce === used && (await this.#isStuck(payment));
+        if (stuck && !account) {
+          // We can't raise its price, so let another account pay. Again, the vault charges only once.
+          if (!payment.settled) await this.#requeue(payment);
+        } else if (!stuck || !(await this.#replace(payment, account!))) {
           await this.#broadcast(payment.raw_tx!, payment.tx_hash!);
         }
         expected = nonce + 1;
@@ -177,7 +252,7 @@ export class Relayer {
     }
   }
 
-  async #send(payment: Payment): Promise<void> {
+  async #send(payment: Payment, lanes: Lane[]): Promise<void> {
     try {
       await this.#simulate(payment.calldata);
     } catch (error) {
@@ -192,25 +267,45 @@ export class Relayer {
     const fees = await this.#chain.client.estimateFeesPerGas();
     if (fees.maxFeePerGas > this.#maxFeePerGas) return;
 
-    const nonce = await this.#nextNonce();
+    // The account with the shortest line, if it can pay. A node refuses a transaction it might not be paid for.
+    const cost = GAS_LIMIT * fees.maxFeePerGas;
+    const [lane] = lanes.filter((l) => l.spare >= cost).sort((a, b) => a.reserved.size - b.reserved.size);
+    if (!lane) {
+      if (lanes.some((l) => l.reserved.size > 0)) return; // there may be enough once those are mined
+      throw new Error("No relayer account has enough to pay for gas");
+    }
+    let nonce = lane.used;
+    while (lane.reserved.has(nonce)) nonce++;
     const sentBlock = await this.#chain.client.getBlockNumber();
-    const { rawTx, txHash } = await this.#sign(payment, nonce, fees);
+    const { rawTx, txHash } = await this.#sign(payment, lane.account, nonce, fees);
 
     // Save first, broadcast second.
     await this.#db.query(
       `update payments set status = 'sent', nonce = $2, raw_tx = $3, tx_hash = $4, sent_block = $5,
-         attempts = attempts + 1
+         relayer = $6, attempts = attempts + 1
        where order_id = $1`,
-      [payment.order_id, nonce, rawTx, txHash, sentBlock.toString()],
+      [payment.order_id, nonce, rawTx, txHash, sentBlock.toString(), lane.account.address.toLowerCase()],
     );
-    await this.#broadcast(rawTx, txHash);
+    lane.reserved.add(nonce);
+    lane.spare -= cost;
+    try {
+      await this.#broadcast(rawTx, txHash);
+    } catch (error) {
+      // It is saved, so the next pass sends it again. Until then the other accounts do the work.
+      lanes.splice(lanes.indexOf(lane), 1);
+      if (lanes.length === 0) throw error;
+      this.#onAccountError(lane.account.address, error);
+    }
   }
 
-  /** Signs the same payment again with a higher fee, if it has waited long enough and the limit allows it. */
-  async #replaceIfStuck(payment: Payment): Promise<boolean> {
+  async #isStuck(payment: Payment): Promise<boolean> {
     const tip = await this.#chain.client.getBlockNumber();
-    if (tip - BigInt(payment.sent_block) < BigInt(this.#stuckAfter)) return false;
+    return tip - BigInt(payment.sent_block) >= BigInt(this.#stuckAfter);
+  }
 
+  /** Signs the same payment again with a higher fee, if the limit allows it. */
+  async #replace(payment: Payment, account: LocalAccount): Promise<boolean> {
+    const tip = await this.#chain.client.getBlockNumber();
     const old = parseTransaction(payment.raw_tx!);
     const now = await this.#chain.client.estimateFeesPerGas();
     const fees = {
@@ -218,7 +313,7 @@ export class Relayer {
       maxPriorityFeePerGas: max(now.maxPriorityFeePerGas, raised(old.maxPriorityFeePerGas ?? 0n)),
     };
     if (fees.maxFeePerGas > this.#maxFeePerGas) return false;
-    const { rawTx, txHash } = await this.#sign(payment, Number(payment.nonce), fees);
+    const { rawTx, txHash } = await this.#sign(payment, account, Number(payment.nonce), fees);
 
     // Keep the old hash: a miner may already have picked that version.
     await this.#db.query(
@@ -230,8 +325,8 @@ export class Relayer {
     return true;
   }
 
-  async #sign(payment: Payment, nonce: number, { maxFeePerGas, maxPriorityFeePerGas }: Fees) {
-    const rawTx = await this.#account.signTransaction({
+  async #sign(payment: Payment, account: LocalAccount, nonce: number, { maxFeePerGas, maxPriorityFeePerGas }: Fees) {
+    const rawTx = await account.signTransaction({
       type: "eip1559",
       chainId: this.#chain.chain.id,
       to: this.#vault.address,
@@ -244,15 +339,18 @@ export class Relayer {
     return { rawTx, txHash: keccak256(rawTx) };
   }
 
-  /** The first nonce that is neither used on-chain nor reserved by a payment we have already signed. */
-  async #nextNonce(): Promise<number> {
-    let next = await this.#chain.client.getTransactionCount({ address: this.#account.address });
-    const reserved = await this.#db.query<{ nonce: string | number }>(
-      "select nonce from payments where status = 'sent' and nonce >= $1 order by nonce",
-      [next],
+  async #lane(account: LocalAccount): Promise<Lane> {
+    const { address } = account;
+    const [used, balance] = await Promise.all([
+      this.#chain.client.getTransactionCount({ address }),
+      this.#chain.client.getBalance({ address }),
+    ]);
+    const waiting = await this.#db.query<Pick<Payment, "nonce" | "raw_tx">>(
+      "select nonce, raw_tx from payments where status = 'sent' and relayer = $1 and nonce >= $2",
+      [address.toLowerCase(), used],
     );
-    for (const { nonce } of reserved) if (Number(nonce) === next) next++;
-    return next;
+    const promised = waiting.reduce((sum, p) => sum + GAS_LIMIT * parseTransaction(p.raw_tx!).maxFeePerGas!, 0n);
+    return { account, used, reserved: new Set(waiting.map((p) => Number(p.nonce))), spare: balance - promised };
   }
 
   async #broadcast(rawTx: Hex, txHash: Hex): Promise<void> {
@@ -302,7 +400,7 @@ export class Relayer {
         abi: sessionVaultAbi,
         functionName: "spend",
         args: args as never,
-        account: this.#account,
+        account: this.#accounts[0]!,
       });
     } catch (error) {
       const revert = error instanceof BaseError && error.walk((e) => e instanceof ContractFunctionRevertedError);
@@ -316,7 +414,7 @@ export class Relayer {
   async #requeue(payment: Payment): Promise<void> {
     if (payment.attempts >= MAX_ATTEMPTS) return this.#fail(payment, "TooManyAttempts");
     await this.#db.query(
-      "update payments set status = 'queued', nonce = null, raw_tx = null, tx_hash = null, replaced = '{}' where order_id = $1",
+      "update payments set status = 'queued', relayer = null, nonce = null, raw_tx = null, tx_hash = null, replaced = '{}' where order_id = $1",
       [payment.order_id],
     );
   }

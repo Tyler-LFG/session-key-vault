@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Chain } from "./chain.ts";
 
 /** Local chains only: replaces the newest blocks so that you can watch the ledger cope. */
-export function registerDevTools(app: FastifyInstance, { client }: Chain, relayer: Address): void {
+export function registerDevTools(app: FastifyInstance, { client }: Chain, relayers: Address[]): void {
   const rpc = (method: string, params: unknown[]) =>
     (client.request as (r: { method: string; params: unknown[] }) => Promise<unknown>)({ method, params });
 
@@ -19,7 +19,7 @@ export function registerDevTools(app: FastifyInstance, { client }: Chain, relaye
     for (let n = tip - BigInt(blocks) + 1n; n <= tip; n++) {
       const block = await client.getBlock({ blockNumber: n, includeTransactions: true });
       for (const tx of block.transactions) {
-        if (isAddressEqual(tx.from, relayer)) continue;
+        if (relayers.some((r) => isAddressEqual(tx.from, r))) continue;
         orphaned.push((await rpc("eth_getRawTransactionByHash", [tx.hash])) as Hex);
       }
     }
