@@ -70,8 +70,8 @@ differ.
 It submits payments and pays the gas. Before accepting one it simulates the call, so a payment that the vault would
 refuse costs nothing.
 
-- The signed transaction is saved before it is sent. After a crash, the same transaction is sent again. If the server
-  was down for so long that it counts as stuck, see below, it is sent with a higher fee and the same nonce.
+- The signed transaction is saved before it is sent. After a crash, the same transaction is sent again. If the
+  network has become more expensive in the meantime, it is sent with a higher fee and the same nonce, see below.
 - A transaction that a reorg removed is sent again. If its nonce can't be used any more, the payment is signed again as
   a new transaction. That is safe because the contract charges an order once.
 - If a reorg also removed the deposit that a payment draws on, the payment waits for the deposit to come back, until its
@@ -86,6 +86,10 @@ nonce that pays at least 12.5% more. Nodes refuse a replacement that raises the 
 
 - Only one transaction can use a nonce, so either the old or the new one is mined, never both.
 - The old one can still win. Its hash is kept, so when it is mined the relayer knows it as its own.
+- The fee only goes up if that can help: the transaction is waiting in the network, or the network now asks for more than
+  it offers. If a node refused it for another reason, such as an empty account, the same one is sent again. Otherwise
+  the fee would climb to the limit without anything having been sent.
+- If the account can't pay for a higher fee, the server logs an error and leaves the transaction as it is.
 - Only the first in line is replaced. The ones behind it may be fine and just waiting.
 - It never offers more than 100 gwei (`MAX_FEE_GWEI`). While the network asks for more, new payments wait in the queue
   until their deadline, and a transaction that is already out stays as it is.

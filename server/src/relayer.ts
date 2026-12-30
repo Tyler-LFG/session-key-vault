@@ -303,7 +303,7 @@ export class Relayer {
     return tip - BigInt(payment.sent_block) >= BigInt(this.#stuckAfter);
   }
 
-  /** Signs the same payment again with a higher fee, if the limit allows it. */
+  /** Signs the same payment again with a higher fee, if that can help and the limit allows it. */
   async #replace(payment: Payment, account: LocalAccount): Promise<boolean> {
     const tip = await this.#chain.client.getBlockNumber();
     const old = parseTransaction(payment.raw_tx!);
@@ -313,6 +313,14 @@ export class Relayer {
       maxPriorityFeePerGas: max(now.maxPriorityFeePerGas, raised(old.maxPriorityFeePerGas ?? 0n)),
     };
     if (fees.maxFeePerGas > this.#maxFeePerGas) return false;
+
+    // If the network doesn't have this version, its price isn't what holds it up, unless prices have passed it.
+    // A node may have refused it for another reason, and would refuse every raise as well.
+    const outbid = now.maxFeePerGas > old.maxFeePerGas! || now.maxPriorityFeePerGas > (old.maxPriorityFeePerGas ?? 0n);
+    if (!outbid && !(await this.#isKnown(payment.tx_hash!))) return false;
+    if ((await this.#chain.client.getBalance({ address: account.address })) < GAS_LIMIT * fees.maxFeePerGas) {
+      throw new Error("A transaction is stuck, and its account can't pay for a higher fee");
+    }
     const { rawTx, txHash } = await this.#sign(payment, account, Number(payment.nonce), fees);
 
     // Keep the old hash: a miner may already have picked that version.
